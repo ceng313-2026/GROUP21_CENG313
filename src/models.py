@@ -56,13 +56,13 @@ class BirdCLEFResNet(nn.Module):
         return self.backbone(x)
 
 
-class BirdCLEFEfficientNet(nn.Module):
+class BirdCLEFConvNeXt(nn.Module):
     def __init__(self, num_classes, pretrained=True, dropout=0.3):
-        super(BirdCLEFEfficientNet, self).__init__()
-        weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
-        self.backbone = models.efficientnet_b0(weights=weights)
+        super(BirdCLEFConvNeXt, self).__init__()
+        weights = models.ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
+        self.backbone = models.convnext_tiny(weights=weights)
 
-        # Adapt the first conv layer from 3 channels to 1 channel
+        # Adapt the first stem conv layer from 3 channels to 1 channel
         original_conv = self.backbone.features[0][0]
         new_conv = nn.Conv2d(
             in_channels=1,
@@ -70,21 +70,23 @@ class BirdCLEFEfficientNet(nn.Module):
             kernel_size=original_conv.kernel_size,
             stride=original_conv.stride,
             padding=original_conv.padding,
-            bias=False,
+            bias=(original_conv.bias is not None),
         )
 
         if pretrained:
             with torch.no_grad():
                 new_conv.weight = nn.Parameter(
-                    torch.sum(original_conv.weight, dim=1, keepdim=True)
+                    torch.mean(original_conv.weight, dim=1, keepdim=True)
                 )
+                if original_conv.bias is not None:
+                    new_conv.bias = nn.Parameter(original_conv.bias.clone())
 
         self.backbone.features[0][0] = new_conv
 
-        # Replace the classifier head
-        in_features = self.backbone.classifier[1].in_features
-        self.backbone.classifier = nn.Sequential(
-            nn.Dropout(p=dropout, inplace=True),
+        # Replace the final linear layer in the classifier head
+        in_features = self.backbone.classifier[2].in_features
+        self.backbone.classifier[2] = nn.Sequential(
+            nn.Dropout(p=dropout),
             nn.Linear(in_features, num_classes),
         )
 
@@ -100,5 +102,9 @@ def build_model(model_name, num_classes, pretrained=True):
         return BirdCLEFResNet(num_classes=num_classes, pretrained=pretrained)
     elif model_name == "efficientnet_b0":
         return BirdCLEFEfficientNet(num_classes=num_classes, pretrained=pretrained)
+    elif model_name == "convnext_tiny":
+        return BirdCLEFConvNeXt(num_classes=num_classes, pretrained=pretrained)
     else:
         raise ValueError(f"Unsupported model_name: {model_name}")
+
+
