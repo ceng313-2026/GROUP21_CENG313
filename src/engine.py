@@ -27,19 +27,25 @@ def train_one_epoch(
     mixup_prob=0.5,
 ):
     model.train()
-    running_loss = 0.0
+
+    running_loss = torch.zeros((), device=device)
     all_preds = []
     all_labels = []
 
     freq_masking = T.FrequencyMasking(freq_mask_param=15).to(device)
     time_masking = T.TimeMasking(time_mask_param=35).to(device)
 
+    amp_enabled = device.type == "cuda"
+
     pbar = tqdm(dataloader, desc="Training")
+
     for waveforms, labels in pbar:
+
+        # Transfer data asynchronously
         waveforms = waveforms.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
 
-        # Compute Mel-spectrogram and dB conversion strictly in FP32
+        # Mel spectrogram and SpecAugment
         with torch.no_grad():
             mels = mel_transform(waveforms)
             mels_db = amplitude_to_db(mels)
@@ -49,47 +55,86 @@ def train_one_epoch(
                 mels_db = freq_masking(mels_db)
                 mels_db = time_masking(mels_db)
 
-        # Apply Mixup with probability mixup_prob
+        # Mixup
         apply_mixup = use_mixup and (np.random.rand() < mixup_prob)
+
         if apply_mixup:
             lam = float(np.random.beta(mixup_alpha, mixup_alpha))
             perm = torch.randperm(mels_db.size(0), device=device)
-            mels_db = lam * mels_db + (1.0 - lam) * mels_db[perm]
-            labels_a, labels_b = labels, labels[perm]
 
-        optimizer.zero_grad()
+            mels_db = (
+                lam * mels_db +
+                (1.0 - lam) * mels_db[perm]
+            )
 
-        with torch.amp.autocast(device_type=device.type, enabled=(scaler is not None)):
+            labels_a = labels
+            labels_b = labels[perm]
+
+        optimizer.zero_grad(set_to_none=True)
+
+        # Forward pass
+        with torch.amp.autocast(
+            device_type=device.type,
+            enabled=amp_enabled
+        ):
             outputs = model(mels_db)
 
+        # Loss
         if apply_mixup:
-            loss = lam * criterion(outputs.float(), labels_a) + (1.0 - lam) * criterion(
-                outputs.float(), labels_b
+            loss = (
+                lam * criterion(outputs.float(), labels_a)
+                + (1.0 - lam) * criterion(outputs.float(), labels_b)
             )
         else:
             loss = criterion(outputs.float(), labels)
 
+        # Backward pass
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=1.0
+            )
+
             scaler.step(optimizer)
             scaler.update()
+
         else:
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=1.0
+            )
+
             optimizer.step()
 
-        running_loss += loss.item()
-        preds = torch.argmax(outputs, dim=1)
-        all_preds.extend(preds.cpu().numpy())
-        all_labels.extend(labels.cpu().numpy())
+        # Accumulate loss on GPU
+        running_loss += loss.detach()
 
-        pbar.set_postfix({"loss": f"{loss.item():.4f}"})
+        # Accumulate predictions and labels on GPU
+        with torch.no_grad():
+            preds = outputs.detach().argmax(dim=1)
 
-    epoch_loss = running_loss / len(dataloader)
-    epoch_acc = sum(p == l for p, l in zip(all_preds, all_labels)) / len(all_labels)
-    epoch_f1 = f1_score(all_labels, all_preds, average="macro", zero_division=0)
+            all_preds.append(preds)
+            all_labels.append(labels)
+
+    # Transfer results to CPU only once per epoch
+    all_preds = torch.cat(all_preds).cpu().numpy()
+    all_labels = torch.cat(all_labels).cpu().numpy()
+
+    epoch_loss = (running_loss / len(dataloader)).item()
+
+    epoch_acc = (all_preds == all_labels).mean()
+
+    epoch_f1 = f1_score(
+        all_labels,
+        all_preds,
+        average="macro",
+        zero_division=0
+    )
 
     return epoch_loss, epoch_acc, epoch_f1
 

@@ -54,6 +54,41 @@ class BirdCLEFResNet(nn.Module):
 
     def forward(self, x):
         return self.backbone(x)
+        
+class BirdCLEFEfficientNet(nn.Module):
+    def __init__(self, num_classes, pretrained=True, dropout=0.3):
+        super(BirdCLEFEfficientNet, self).__init__()
+        weights = models.EfficientNet_B0_Weights.DEFAULT if pretrained else None
+        self.backbone = models.efficientnet_b0(weights=weights)
+
+        # Adapt the first conv layer from 3 channels to 1 channel
+        original_conv = self.backbone.features[0][0]
+        new_conv = nn.Conv2d(
+            in_channels=1,
+            out_channels=original_conv.out_channels,
+            kernel_size=original_conv.kernel_size,
+            stride=original_conv.stride,
+            padding=original_conv.padding,
+            bias=False,
+        )
+
+        if pretrained:
+            with torch.no_grad():
+                new_conv.weight = nn.Parameter(
+                    torch.sum(original_conv.weight, dim=1, keepdim=True)
+                )
+
+        self.backbone.features[0][0] = new_conv
+
+        # Replace the classifier head
+        in_features = self.backbone.classifier[1].in_features
+        self.backbone.classifier = nn.Sequential(
+            nn.Dropout(p=dropout, inplace=True),
+            nn.Linear(in_features, num_classes),
+        )
+
+    def forward(self, x):
+        return self.backbone(x)
 
 
 class BirdCLEFConvNeXt(nn.Module):
